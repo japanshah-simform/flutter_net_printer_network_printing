@@ -1,7 +1,5 @@
 import 'dart:async';
-
 import 'package:flutter/material.dart';
-import 'package:flutter_esc_pos_utils/flutter_esc_pos_utils.dart';
 import 'package:flutter_net_printer/flutter_net_printer.dart';
 import 'package:flutter_net_printer/model/network_device.dart';
 
@@ -9,21 +7,51 @@ void main() {
   runApp(const MyApp());
 }
 
-class MyApp extends StatefulWidget {
+class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
   @override
-  State<MyApp> createState() => _MyAppState();
+  Widget build(BuildContext context) {
+    return const MaterialApp(home: _HomeScreen());
+  }
 }
 
-class _MyAppState extends State<MyApp> {
-  final TextEditingController _controllerAddress = TextEditingController();
-  final TextEditingController _controllerPort = TextEditingController();
+class _HomeScreen extends StatefulWidget {
+  const _HomeScreen();
 
+  @override
+  State<_HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<_HomeScreen> {
+  
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text('Flutter Net Printer Example')),
+      body: const FlutterNetPrinterPage(),
+    );
+  }
+}
+
+// ── Page 1: flutter_net_printer ─────────────────────────────────────────────
+
+class FlutterNetPrinterPage extends StatefulWidget {
+  const FlutterNetPrinterPage({super.key});
+
+  @override
+  State<FlutterNetPrinterPage> createState() => _FlutterNetPrinterPageState();
+}
+
+class _FlutterNetPrinterPageState extends State<FlutterNetPrinterPage> {
   final _flutterNetPrinterPlugin = FlutterNetPrinter();
   Stream<List<NetworkDevice>>? _printerStream;
   StreamSubscription<List<NetworkDevice>>? _printerSubscription;
-  NetworkDevice? connectedPrinter;
+
+  NetworkDevice? _connectedDevice;
+  NetworkDevice? _connectingDevice;
+  bool _isPrinting = false;
 
   @override
   void initState() {
@@ -36,302 +64,170 @@ class _MyAppState extends State<MyApp> {
       // Cancel any existing subscription before starting a new discovery
       _printerSubscription?.cancel();
       _printerSubscription = null;
-      // Clear any existing stream
-      _printerStream = null;
-      // Start discovering printers on the default port (9100)
-      _printerStream = _flutterNetPrinterPlugin.discoverPrinters(
-        port: 9100,
-        timeout: Duration(milliseconds: 200),
-      );
+      setState(() => _printerStream = null);
+      // Scan all common printer ports on the current Wi-Fi subnet.
+      setState(() {
+        _printerStream = _flutterNetPrinterPlugin.discoverPrinters(
+          ports: [9100, 631],
+          timeout: Duration(milliseconds: 200),
+        );
+      });
     } catch (e) {
       // Handle any errors that occur during discovery
     }
   }
 
-  void _cancelDiscovery() {
-    // Cancel the current discovery subscription if it exists
-    _printerSubscription?.cancel();
-    _printerSubscription = null;
-    // Optionally, you can show a message to the user
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Discovery cancelled')));
-  }
-
-  void _isDeviceAvailable(BuildContext context) async {
-    final address =
-        _controllerAddress.text.isNotEmpty ? _controllerAddress.text : '';
-    final port =
-        _controllerPort.text.isNotEmpty
-            ? int.tryParse(_controllerPort.text) ?? 9100
-            : 9100;
-
-    if (address.isEmpty) {
-      return;
-    }
-
-    final device = await _flutterNetPrinterPlugin.isDeviceAvailable(
-      address,
-      port,
-      Duration(seconds: 10),
+  Future<void> _connectToDevice(NetworkDevice device) async {
+    setState(() => _connectingDevice = device);
+    final result = await _flutterNetPrinterPlugin.connectToPrinter(
+      device.address,
+      device.port,
     );
-    if (device != null) {
-      // Device is available, you can proceed with printing
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Device is available: ${device.address}:${device.port}',
-            ),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
-    } else {
-      // Device is not available, handle accordingly
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Device is not available: $address:$port'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+    if (!mounted) return;
+    setState(() {
+      _connectingDevice = null;
+      _connectedDevice = result != null ? device : null;
+    });
+    if (result == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to connect to ${device.address}:${device.port}')),
+      );
     }
   }
 
-  void _connectPrinter() async {
-    final address =
-        _controllerAddress.text.isNotEmpty ? _controllerAddress.text : '';
-    final port =
-        _controllerPort.text.isNotEmpty
-            ? int.tryParse(_controllerPort.text) ?? 9100
-            : 9100;
-
-    if (address.isEmpty) {
-      return;
-    }
-
-    connectedPrinter = await _flutterNetPrinterPlugin.connectToPrinter(
-      address,
-      port,
-    );
-
-    setState(() {});
+  Future<void> _disconnect() async {
+    await _flutterNetPrinterPlugin.disconnect();
+    if (!mounted) return;
+    setState(() => _connectedDevice = null);
   }
 
-  void _printTestFromConnected() async {
-    final bytes = await _generateTicket();
-
-    _flutterNetPrinterPlugin
-        .printBytes(data: bytes)
-        .then((_) {
-          // Handle successful printing
-        })
-        .catchError((error) {
-          // Handle any errors that occur during printing
-        });
+  Future<void> _print() async {
+    setState(() => _isPrinting = true);
+    // ESC @ (init) + notification text + line feeds
+    final data = [
+      0x1B, 0x40, // ESC @ — initialize printer
+      ...'Test Print\nIf you receive a print, please reach me out to japan.shah@simformsolutions.com\n\n\n'
+          .codeUnits,
+    ];
+    await _flutterNetPrinterPlugin.printBytes(data: data);
+    if (!mounted) return;
+    setState(() => _isPrinting = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Print job sent')),
+    );
   }
 
-  void _printTestFromInputAddress() async {
-    final address =
-        _controllerAddress.text.isNotEmpty ? _controllerAddress.text : '';
-    final port =
-        _controllerPort.text.isNotEmpty
-            ? int.tryParse(_controllerPort.text) ?? 9100
-            : 9100;
+  bool _isDeviceConnected(NetworkDevice device) =>
+      _connectedDevice != null &&
+      _connectedDevice!.address == device.address &&
+      _connectedDevice!.port == device.port;
 
-    if (address.isEmpty) {
-      return;
-    }
-
-    final bytes = await _generateTicket();
-
-    _flutterNetPrinterPlugin
-        .sendData(address, port, bytes, Duration(seconds: 10))
-        .then((_) {
-          // Handle successful sending of data
-        })
-        .catchError((error) {
-          // Handle any errors that occur during sending
-        });
-  }
-
-  Future<List<int>> _generateTicket() async {
-    final profile = await CapabilityProfile.load();
-    final generator = Generator(PaperSize.mm80, profile);
-    List<int> bytes = [];
-
-    bytes += generator.text(
-      'Regular: aA bB cC dD eE fF gG hH iI jJ kK lL mM nN oO pP qQ rR sS tT uU vV wW xX yY zZ',
-    );
-    bytes += generator.text(
-      'Special 1: àÀ èÈ éÉ ûÛ üÜ çÇ ôÔ',
-      styles: const PosStyles(codeTable: 'CP1252'),
-    );
-    bytes += generator.text(
-      'Special 2: blåbærgrød',
-      styles: const PosStyles(codeTable: 'CP1252'),
-    );
-
-    bytes += generator.text('Bold text', styles: const PosStyles(bold: true));
-    bytes += generator.text(
-      'Reverse text',
-      styles: const PosStyles(reverse: true),
-    );
-    bytes += generator.text(
-      'Underlined text',
-      styles: const PosStyles(underline: true),
-      linesAfter: 1,
-    );
-    bytes += generator.text(
-      'Align left',
-      styles: const PosStyles(align: PosAlign.left),
-    );
-    bytes += generator.text(
-      'Align center',
-      styles: const PosStyles(align: PosAlign.center),
-    );
-    bytes += generator.text(
-      'Align right',
-      styles: const PosStyles(align: PosAlign.right),
-      linesAfter: 1,
-    );
-    bytes += generator.feed(2);
-    bytes += generator.cut();
-    return bytes;
-  }
+  bool _isDeviceConnecting(NetworkDevice device) =>
+      _connectingDevice != null &&
+      _connectingDevice!.address == device.address &&
+      _connectingDevice!.port == device.port;
 
   @override
   void dispose() {
     _printerSubscription?.cancel();
     _printerSubscription = null;
-    _controllerAddress.dispose();
-    _controllerPort.dispose();
+    _flutterNetPrinterPlugin.disconnect();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      home: Scaffold(
-        appBar: AppBar(title: const Text('Plugin example app')),
-        body: Container(
-          margin: const EdgeInsets.all(16.0),
-          child: Column(
-            children: [
-              Expanded(
-                child: StreamBuilder<List<NetworkDevice>>(
-                  stream: _printerStream,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const Center(child: CircularProgressIndicator());
-                    } else if (snapshot.hasError) {
-                      return Center(child: Text('Error: ${snapshot.error}'));
-                    } else if (!snapshot.hasData || snapshot.data!.isEmpty) {
-                      return const Center(child: Text('No printers found'));
-                    } else {
-                      final devices = snapshot.data!;
-                      return ListView.builder(
-                        itemCount: devices.length,
-                        itemBuilder: (context, index) {
-                          final device = devices[index];
-                          return ListTile(
-                            title: Text(device.name ?? 'Unknown Printer'),
-                            subtitle: Text('${device.address}:${device.port}'),
-                          );
-                        },
-                      );
-                    }
-                  },
-                ),
-              ),
-              // Show text field for IP address and port
-              Row(
+    return Container(
+      margin: const EdgeInsets.all(16.0),
+      child: Column(
+        children: [
+          if (_connectedDevice != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12.0),
+              child: Row(
                 children: [
+                  const Icon(Icons.check_circle, color: Colors.green),
+                  const SizedBox(width: 8),
                   Expanded(
-                    child: TextField(
-                      controller: _controllerAddress,
-                      decoration: InputDecoration(
-                        labelText: 'IP Address',
-                        hintText: 'Enter printer IP address',
-                      ),
-                      onChanged: (value) {
-                        // Handle IP address input
-                      },
+                    child: Text(
+                      'Connected: ${_connectedDevice!.address}:${_connectedDevice!.port}',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                   ),
-                  SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _controllerPort,
-                      decoration: InputDecoration(
-                        labelText: 'Port',
-                        hintText: 'Enter printer port',
-                      ),
-                      onChanged: (value) {
-                        // Handle port input
-                      },
-                    ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: _isPrinting ? null : _print,
+                    icon: _isPrinting
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.print),
+                    label: const Text('Print'),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: _disconnect,
+                    child: const Text('Disconnect'),
                   ),
                 ],
               ),
-              SizedBox(height: 16),
-              if (connectedPrinter != null) ...[
-                Text(
-                  'Connected to: ${connectedPrinter!.address}:${connectedPrinter!.port}',
-                  style: TextStyle(color: Colors.green),
-                ),
-                SizedBox(height: 8),
-              ],
-              // Connect button
-              ElevatedButton(
-                onPressed: () {
-                  _connectPrinter();
-                },
-                child: const Text('Connect Printer'),
-              ),
-              SizedBox(height: 16),
-              ElevatedButton(
-                onPressed: () {
-                  _printTestFromConnected();
-                },
-                child: const Text('Print From Connected Printer'),
-              ),
-              SizedBox(height: 16),
-              ElevatedButton(
-                onPressed: () {
-                  _printTestFromInputAddress();
-                },
-                child: const Text('Print From Input Address'),
-              ),
-              SizedBox(height: 16),
-              // Button device availability check
-              Builder(
-                builder: (context) {
-                  return ElevatedButton(
-                    onPressed: () {
-                      _isDeviceAvailable(context);
+            ),
+          Expanded(
+            child: StreamBuilder<List<NetworkDevice>>(
+              stream: _printerStream,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(child: CircularProgressIndicator());
+                } else if (snapshot.hasError) {
+                  return Center(child: Text('Error: ${snapshot.error}'));
+                } else if (!snapshot.hasData || snapshot.data!.isEmpty) {
+                  return const Center(child: Text('No printers found'));
+                } else {
+                  final devices = snapshot.data!;
+                  return ListView.builder(
+                    itemCount: devices.length,
+                    itemBuilder: (context, index) {
+                      final device = devices[index];
+                      final isConnected = _isDeviceConnected(device);
+                      final isConnecting = _isDeviceConnecting(device);
+                      return ListTile(
+                        leading: Icon(
+                          Icons.print,
+                          color: isConnected ? Colors.green : null,
+                        ),
+                        title: Text(device.name ?? device.address),
+                        subtitle: Text('${device.address}:${device.port}'),
+                        trailing: isConnected
+                            ? const Chip(
+                                label: Text('Connected'),
+                                backgroundColor: Colors.green,
+                                labelStyle: TextStyle(color: Colors.white),
+                              )
+                            : FilledButton(
+                                onPressed: isConnecting
+                                    ? null
+                                    : () => _connectToDevice(device),
+                                child: isConnecting
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: Colors.white,
+                                        ),
+                                      )
+                                    : const Text('Connect'),
+                              ),
+                      );
                     },
-                    child: const Text('Check Device Availability'),
                   );
-                },
-              ),
-              SizedBox(height: 16),
-              Builder(
-                builder: (context) {
-                  return ElevatedButton(
-                    onPressed: () {
-                      _cancelDiscovery();
-                    },
-                    child: const Text('Cancel Discovery'),
-                  );
-                },
-              ),
-              SizedBox(height: 16),
-            ],
+                }
+              },
+            ),
           ),
-        ),
+        ],
       ),
     );
   }

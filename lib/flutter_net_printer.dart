@@ -19,16 +19,16 @@ class FlutterNetPrinter {
 
   /// Discovers printers available on the network.
   ///
-  /// This method scans the network for devices that are accessible on the specified port
-  /// within the given timeout duration. It returns a stream of `List<NetworkDevice`
-  /// containing the discovered printers.
+  /// Scans the current Wi-Fi subnet for devices listening on any of the given [ports].
+  /// Each open port on a host is reported as a separate [NetworkDevice].
   ///
-  /// - [port]: The port number to scan for printers. Defaults to 9100.
-  /// - [timeout]: The duration to wait for a response from devices. Defaults to 1 second.
+  /// - [ports]: The list of ports to probe on each host.
+  ///   Defaults to the common printer ports: 9100 (RAW), 631 (IPP).
+  /// - [timeout]: Per-connection timeout. Defaults to 1 second.
   ///
-  /// Returns a `Stream<List<NetworkDevice>>` containing the discovered printers.
+  /// Returns a `Stream<List<NetworkDevice>>` that emits the growing list of discovered devices.
   Stream<List<NetworkDevice>> discoverPrinters({
-    int port = 9100,
+    List<int> ports = const [9100, 631],
     Duration timeout = const Duration(seconds: 1),
   }) {
     late StreamController<List<NetworkDevice>> controller;
@@ -38,7 +38,7 @@ class FlutterNetPrinter {
       onListen: () {
         NetworkManager.discoverPrinters(
           controller: controller,
-          port: port,
+          ports: ports,
           timeout: timeout,
           shouldCancel: () => isCancelled,
         );
@@ -46,7 +46,9 @@ class FlutterNetPrinter {
       onCancel: () {
         print('Stream subscription cancelled');
         isCancelled = true;
-        controller.close();
+        if (!controller.isClosed) {
+          controller.close();
+        }
       },
     );
 
