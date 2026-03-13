@@ -13,6 +13,7 @@ class NetworkManager {
     List<int> ports = const [9100, 631],
     Duration timeout = const Duration(seconds: 1),
     required bool Function() shouldCancel,
+    int concurrency = 50,
   }) async {
     try {
       for (final port in ports) {
@@ -21,7 +22,6 @@ class NetworkManager {
         }
       }
 
-      final devices = <NetworkDevice>[];
       final info = NetworkInfo();
       final ip = await info.getWifiIP();
       final mask = await info.getWifiSubmask();
@@ -48,41 +48,71 @@ class NetworkManager {
       final network = ipInt & maskInt;
       final broadcast = network | (~maskInt & 0xFFFFFFFF);
 
-      for (var i = network + 1; i < broadcast; i++) {
-        if (shouldCancel()) break;
+      dev.log(
+        'Scanning subnet: '
+        '${(network >> 24) & 0xFF}.${(network >> 16) & 0xFF}.'
+        '${(network >> 8) & 0xFF}.${network & 0xFF} '
+        '– ${(broadcast >> 24) & 0xFF}.${(broadcast >> 16) & 0xFF}.'
+        '${(broadcast >> 8) & 0xFF}.${broadcast & 0xFF} '
+        '(${broadcast - network - 1} hosts)',
+      );
 
-        final address =
-            '${(i >> 24) & 0xFF}.${(i >> 16) & 0xFF}.${(i >> 8) & 0xFF}.${i & 0xFF}';
+      // Collect all host addresses in the subnet.
+      final addresses = <String>[
+        for (var i = network + 1; i < broadcast; i++)
+          '${(i >> 24) & 0xFF}.${(i >> 16) & 0xFF}.${(i >> 8) & 0xFF}.${i & 0xFF}',
+      ];
 
-        // Probe all ports for this host concurrently.
-        final openPorts = await _scanPorts(address, ports, timeout);
+      // Shared mutable state protected by single-threaded Dart event loop.
+      final devices = <NetworkDevice>[];
+      final semaphore = _Semaphore(concurrency);
 
-        if (openPorts.isEmpty || shouldCancel()) continue;
+      // Scan all hosts concurrently, bounded by [concurrency].
+      // The semaphore is released immediately after port scanning so that
+      // slow name-enrichment (HTTP probes, reverse DNS) never blocks the
+      // port-scan concurrency pool.
+      await Future.wait(
+        addresses.map((address) async {
+          if (shouldCancel()) return;
+          await semaphore.acquire();
 
-        // Try to get a friendly printer name via HTTP/HTTPS/PJL.
-        String? deviceName = await probePrinterName(address, openPorts.first);
-
-        // Fall back to reverse DNS if probing returned nothing.
-        if (deviceName == null) {
+          // --- port scan (semaphore held only during this phase) ---
+          List<int> openPorts;
           try {
-            final resolved = await InternetAddress(address).reverse();
-            deviceName = resolved.host;
-          } catch (_) {
-            // Reverse DNS also failed; leave name as null.
+            if (shouldCancel()) return;
+            openPorts = await _scanPorts(address, ports, timeout);
+          } finally {
+            semaphore.release();
           }
-        }
 
-        for (final port in openPorts) {
-          devices.add(
-            NetworkDevice(address: address, port: port, name: deviceName),
-          );
-          dev.log('Found device at $address:$port (name: $deviceName)');
-        }
+          if (openPorts.isEmpty || shouldCancel()) return;
 
-        if (!shouldCancel()) {
-          controller.add(List<NetworkDevice>.from(devices));
-        }
-      }
+          // --- name enrichment (runs outside the semaphore) ---
+          String? deviceName =
+              await probePrinterName(address, openPorts.first);
+
+          // Fall back to reverse DNS if probing returned nothing.
+          if (deviceName == null) {
+            try {
+              final resolved = await InternetAddress(address).reverse();
+              deviceName = resolved.host;
+            } catch (_) {
+              // Reverse DNS also failed; leave name as null.
+            }
+          }
+
+          for (final port in openPorts) {
+            devices.add(
+              NetworkDevice(address: address, port: port, name: deviceName),
+            );
+            dev.log('Found device at $address:$port (name: $deviceName)');
+          }
+
+          if (!shouldCancel()) {
+            controller.add(List<NetworkDevice>.from(devices));
+          }
+        }),
+      );
     } catch (e) {
       if (!shouldCancel()) {
         controller.addError(e);
@@ -227,20 +257,25 @@ class NetworkManager {
       '/DevMgmt/ProductConfigDyn.xml',
     ];
 
-    for (final path in paths) {
-      final byHttp = await _probeNameViaHttp(ip, path: path, secure: false);
-      if (byHttp != null) {
-        dev.log('[name-enrich] HTTP($path) name for $ip: $byHttp');
-        return byHttp;
-      }
+    // Fire all HTTP probes concurrently, take the first non-null result.
+    final httpResults = await Future.wait(
+      paths.map((p) => _probeNameViaHttp(ip, path: p, secure: false)),
+    );
+    final byHttp = httpResults.firstWhere((r) => r != null, orElse: () => null);
+    if (byHttp != null) {
+      dev.log('[name-enrich] HTTP name for $ip: $byHttp');
+      return byHttp;
     }
 
-    for (final path in paths) {
-      final byHttps = await _probeNameViaHttp(ip, path: path, secure: true);
-      if (byHttps != null) {
-        dev.log('[name-enrich] HTTPS($path) name for $ip: $byHttps');
-        return byHttps;
-      }
+    // Fire all HTTPS probes concurrently.
+    final httpsResults = await Future.wait(
+      paths.map((p) => _probeNameViaHttp(ip, path: p, secure: true)),
+    );
+    final byHttps =
+        httpsResults.firstWhere((r) => r != null, orElse: () => null);
+    if (byHttps != null) {
+      dev.log('[name-enrich] HTTPS name for $ip: $byHttps');
+      return byHttps;
     }
 
     final byPjl = await _probeNameViaPjl(ip, port);
@@ -349,6 +384,7 @@ class NetworkManager {
 
   /// Probe a printer name by sending a PJL INFO ID request over a raw socket.
   static Future<String?> _probeNameViaPjl(String ip, int port) async {
+
     Socket? socket;
     try {
       socket = await Socket.connect(
@@ -396,6 +432,31 @@ class NetworkManager {
       return null;
     } finally {
       socket?.destroy();
+    }
+  }
+}
+
+/// A simple counting semaphore that limits concurrent async operations.
+class _Semaphore {
+  _Semaphore(int maxCount) : _currentCount = maxCount;
+  int _currentCount;
+  final _waitQueue = <Completer<void>>[];
+
+  Future<void> acquire() async {
+    if (_currentCount > 0) {
+      _currentCount--;
+      return;
+    }
+    final completer = Completer<void>();
+    _waitQueue.add(completer);
+    await completer.future;
+  }
+
+  void release() {
+    if (_waitQueue.isNotEmpty) {
+      _waitQueue.removeAt(0).complete();
+    } else {
+      _currentCount++;
     }
   }
 }

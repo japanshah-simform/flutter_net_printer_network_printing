@@ -25,11 +25,13 @@ class FlutterNetPrinter {
   /// - [ports]: The list of ports to probe on each host.
   ///   Defaults to the common printer ports: 9100 (RAW), 631 (IPP).
   /// - [timeout]: Per-connection timeout. Defaults to 1 second.
+  /// - [concurrency]: Maximum number of hosts scanned simultaneously. Defaults to 50.
   ///
   /// Returns a `Stream<List<NetworkDevice>>` that emits the growing list of discovered devices.
   Stream<List<NetworkDevice>> discoverPrinters({
     List<int> ports = const [9100, 631],
     Duration timeout = const Duration(seconds: 1),
+    int concurrency = 50,
   }) {
     late StreamController<List<NetworkDevice>> controller;
     bool isCancelled = false;
@@ -41,6 +43,7 @@ class FlutterNetPrinter {
           ports: ports,
           timeout: timeout,
           shouldCancel: () => isCancelled,
+          concurrency: concurrency,
         );
       },
       onCancel: () {
